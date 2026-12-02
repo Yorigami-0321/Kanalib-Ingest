@@ -134,6 +134,36 @@ fn authed_app(fixture: &Fixture) -> Router {
     )
 }
 
+fn app_with_sources(fixture: &Fixture) -> Router {
+    admin::router(
+        AdminState::new(
+            fixture.db_path.clone(),
+            Arc::clone(&fixture.state),
+            Some(fixture.rules_path.clone()),
+            Arc::new(Metrics::default()),
+        )
+        .with_tagging_endpoint(Some("http://10.126.126.2:8793/tag".to_string()))
+        .with_sources(vec![
+            json!({
+                "id": "public",
+                "kind": "public",
+                "enabled": true,
+                "active": true,
+                "targets": [{ "kind": "ranking", "mode": "daily", "limit": 10 }],
+                "bookmark_users": 0,
+            }),
+            json!({
+                "id": "pixiv",
+                "kind": "pixiv",
+                "enabled": false,
+                "active": false,
+                "targets": [],
+                "bookmark_users": 0,
+            }),
+        ]),
+    )
+}
+
 fn get(uri: &str) -> Request<Body> {
     Request::builder().uri(uri).body(Body::empty()).unwrap()
 }
@@ -423,6 +453,108 @@ async fn recheck_requeues_review_and_requires_force_for_allow() {
 }
 
 #[tokio::test]
+async fn tagging_queue_toggle_persists_and_requeues_unavailable_reviews() {
+    let fixture = fixture();
+    let db = Db::open(&fixture.db_path).unwrap();
+    db.connection()
+        .execute(
+            "UPDATE items SET decision_reason='tag budget short; tagger unavailable' WHERE id=?1",
+            [item_id('a')],
+        )
+        .unwrap();
+    drop(db);
+
+    let app = app(&fixture);
+    let response = app
+        .clone()
+        .oneshot(get("/admin/api/tagging"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let initial = body_json(response).await;
+    assert_eq!(initial["enabled"], false);
+    assert_eq!(initial["tagger_unavailable_reviews"], 1);
+
+    let response = app
+        .clone()
+        .oneshot(post("/admin/api/tagging/queue", json!({ "enabled": true })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let started = body_json(response).await;
+    assert_eq!(started["enabled"], true);
+    assert_eq!(started["requeued"], 1);
+    assert_eq!(decision(&fixture.db_path, &item_id('a')), "pending");
+
+    let response = app
+        .clone()
+        .oneshot(get("/admin/api/tagging"))
+        .await
+        .unwrap();
+    let queued = body_json(response).await;
+    assert_eq!(queued["pending"], 1);
+    let pending_items = queued["pending_items"].as_array().unwrap();
+    assert_eq!(pending_items.len(), 1);
+    assert_eq!(pending_items[0]["id"], item_id('a'));
+    assert_eq!(pending_items[0]["title"], "Clean");
+
+    let db = Db::open_read(&fixture.db_path).unwrap();
+    assert!(db.tagging_queue_enabled(false).unwrap());
+    drop(db);
+
+    let response = app
+        .clone()
+        .oneshot(post(
+            "/admin/api/tagging/queue",
+            json!({ "enabled": false }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let stopped = body_json(response).await;
+    assert_eq!(stopped["enabled"], false);
+
+    let response = app.oneshot(get("/admin/api/status")).await.unwrap();
+    let status = body_json(response).await;
+    assert_eq!(status["tagging"]["enabled"], false);
+    assert_eq!(status["tagging"]["tagger_unavailable_reviews"], 0);
+}
+
+#[tokio::test]
+async fn sources_api_merges_item_counts_without_secrets() {
+    let fixture = fixture();
+    let app = app_with_sources(&fixture);
+
+    let response = app.oneshot(get("/admin/api/sources")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let sources = body["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0]["id"], "public");
+    assert_eq!(sources[0]["enabled"], true);
+    assert_eq!(sources[0]["items"], 0);
+    assert_eq!(sources[0]["targets"][0]["mode"], "daily");
+    assert_eq!(sources[1]["id"], "pixiv");
+    assert_eq!(sources[1]["enabled"], false);
+    // fixture 里的两条 item 都属于 pixiv。
+    assert_eq!(sources[1]["items"], 2);
+}
+
+#[tokio::test]
+async fn tagging_api_exposes_configured_backend_and_request_counters() {
+    let fixture = fixture();
+    let app = app_with_sources(&fixture);
+
+    let response = app.oneshot(get("/admin/api/tagging")).await.unwrap();
+    let body = body_json(response).await;
+    assert_eq!(body["configured"], true);
+    assert_eq!(body["endpoint"], "http://10.126.126.2:8793/tag");
+    assert_eq!(body["tagger_requests_total"], 0);
+    assert_eq!(body["model_errors_total"], 0);
+    assert_eq!(body["model_error_streak"], 0);
+}
+
+#[tokio::test]
 async fn admin_page_contains_diff_preview_panel() {
     let fixture = fixture();
     let app = app(&fixture);
@@ -435,6 +567,8 @@ async fn admin_page_contains_diff_preview_panel() {
     let html = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(html.contains("id=\"diff-panel\""), "{html}");
     assert!(html.contains("previewProposal("), "{html}");
+    assert!(html.contains("id=\"tagging-toggle\""), "{html}");
+    assert!(html.contains("/admin/api/tagging/queue"), "{html}");
 }
 
 #[tokio::test]

@@ -46,7 +46,7 @@ pub struct RulesSection {
 impl Default for RulesSection {
     fn default() -> Self {
         Self {
-            version: "2026-11-25.1".to_string(),
+            version: "2026-11-28.1".to_string(),
             config_hash_check: true,
             blacklist: Blacklist::default(),
             rating: RatingRules::default(),
@@ -1238,19 +1238,299 @@ ignore = ["Original"]
         });
         let blacklist = &parsed.config.rules.blacklist;
         assert_eq!(blacklist.users.len(), 9);
-        assert_eq!(blacklist.tags.len(), 142);
-        assert_eq!(blacklist.watch.len(), 18);
-        assert_eq!(blacklist.combos.len(), 2);
+        assert_eq!(blacklist.tags.len(), 205);
+        assert_eq!(blacklist.watch.len(), 27);
+        assert_eq!(blacklist.combos.len(), 3);
         let names = blacklist
             .combos
             .iter()
             .map(|combo| combo.name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names, vec!["creature_only", "male_only"]);
-        assert_eq!(parsed.version, "2026-11-25.1");
+        assert_eq!(names, vec!["creature_only", "male_only", "non_human_only"]);
+        assert_eq!(parsed.version, "2026-11-28.1");
     }
 
-    /// 用发版规则模板 + 打标模型对两张截图的真实输出，确认组合条件确实生效。
+    /// 用户 2026-11-28 报的四类图：书封面、宣传图、Q 版、非人像。
+    #[test]
+    fn shipped_template_blocks_covers_promos_chibi_and_non_human() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/rules.toml.example");
+        let rules = load_file(&path).unwrap().config;
+        let db = crate::db::Db::open_in_memory().unwrap();
+
+        let cases = [
+            (
+                "miku promo sheet",
+                vec![
+                    "hatsune_miku",
+                    "vocaloid",
+                    "yuki_miku",
+                    "highres",
+                    "hat",
+                    "1girl",
+                    "gloves",
+                    "holding_wand",
+                    "wand",
+                    "smile",
+                    "rating:g",
+                    "twintails",
+                    "white_hat",
+                    "white_gloves",
+                    "long_hair",
+                    "blue_hair",
+                    "full_body",
+                    "multiple_views",
+                ],
+            ),
+            (
+                "book cover",
+                vec![
+                    "highres",
+                    "flower",
+                    "rating:g",
+                    "1girl",
+                    "holding",
+                    "solo",
+                    "crown",
+                    "long_hair",
+                    "yellow_flower",
+                    "bouquet",
+                    "blonde_hair",
+                    "cover",
+                    "magazine_cover",
+                    "cover_page",
+                ],
+            ),
+            (
+                "promo banner",
+                vec![
+                    "highres",
+                    "rating:g",
+                    "1girl",
+                    "solo",
+                    "promotional_art",
+                    "key_visual",
+                    "merchandise_available",
+                    "announcement_celebration",
+                ],
+            ),
+            (
+                "cat sushi",
+                vec![
+                    "food",
+                    "no_humans",
+                    "cat",
+                    "tamagoyaki",
+                    "animal",
+                    "sushi",
+                    "signature",
+                    "food_focus",
+                    "animal_focus",
+                    "original",
+                ],
+            ),
+            (
+                "chibi sticker",
+                vec![
+                    "highres",
+                    "1girl",
+                    "bandaid",
+                    "original",
+                    "gloves",
+                    "blue_eyes",
+                    "solo",
+                    "red_hair",
+                    "outline",
+                    "full_body",
+                    "chibi",
+                    "sticker",
+                ],
+            ),
+            (
+                "expression chart",
+                vec![
+                    "highres",
+                    "rating:g",
+                    "original",
+                    "expression_chart",
+                    "multiple_views",
+                    "1girl",
+                ],
+            ),
+        ];
+        for (label, tags) in cases {
+            let mut subject = subject();
+            subject.tags = tags.iter().map(|tag| (tag.to_string(), None)).collect();
+            let outcome = evaluate(DecisionInput {
+                db: &db,
+                config: &rules,
+                subject: &subject,
+            })
+            .unwrap_or_else(|error| panic!("{label} must evaluate: {error}"));
+            assert_eq!(
+                outcome.decision,
+                Decision::Block,
+                "{label} should be blocked"
+            );
+        }
+    }
+
+    /// 同一批词里刻意只放进 watch 的「画面里有该物件」，不能误判成整张图就是物料。
+    #[test]
+    fn shipped_template_reviews_but_does_not_block_scene_props() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/rules.toml.example");
+        let rules = load_file(&path).unwrap().config;
+        let db = crate::db::Db::open_in_memory().unwrap();
+
+        let cases = [
+            (
+                "school festival banner",
+                vec![
+                    "highres",
+                    "rating:g",
+                    "1girl",
+                    "solo",
+                    "school_festival",
+                    "banner",
+                    "outdoors",
+                ],
+            ),
+            (
+                "poster on wall",
+                vec![
+                    "highres",
+                    "rating:g",
+                    "1boy",
+                    "1girl",
+                    "solo",
+                    "poster_(object)",
+                    "room",
+                ],
+            ),
+            (
+                "chibi mascot in corner",
+                vec![
+                    "highres",
+                    "rating:g",
+                    "1girl",
+                    "solo",
+                    "chibi_inset",
+                    "chibi_on_head",
+                ],
+            ),
+        ];
+        for (label, tags) in cases {
+            let mut subject = subject();
+            subject.tags = tags.iter().map(|tag| (tag.to_string(), None)).collect();
+            let outcome = evaluate(DecisionInput {
+                db: &db,
+                config: &rules,
+                subject: &subject,
+            })
+            .unwrap_or_else(|error| panic!("{label} must evaluate: {error}"));
+            assert_eq!(
+                outcome.decision,
+                Decision::Review,
+                "{label} should go to review, got {outcome:?}"
+            );
+        }
+    }
+
+    /// 非人像判定必须区分「焦点在动物/景物」和「画面里没有人」：
+    /// 少女抱猫、角色站在风景里都带 focus 词，但仍有人，不能拦。
+    #[test]
+    fn shipped_template_allows_humans_with_animal_or_scenery_focus() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/rules.toml.example");
+        let rules = load_file(&path).unwrap().config;
+        let db = crate::db::Db::open_in_memory().unwrap();
+
+        let cases = [
+            (
+                "girl holding a cat",
+                vec!["highres", "1girl", "solo", "cat", "animal_focus", "indoors"],
+            ),
+            (
+                "girl eating cake",
+                vec!["highres", "1girl", "solo", "cake", "food_focus", "eating"],
+            ),
+            (
+                "girl in torii scenery",
+                vec!["highres", "1girl", "solo", "scenery", "torii", "outdoors"],
+            ),
+            (
+                "pixiv scenery tag with a person",
+                vec!["highres", "1girl", "solo", "風景", "空", "屋外"],
+            ),
+        ];
+        for (label, tags) in cases {
+            let mut subject = subject();
+            subject.tags = tags.iter().map(|tag| (tag.to_string(), None)).collect();
+            let outcome = evaluate(DecisionInput {
+                db: &db,
+                config: &rules,
+                subject: &subject,
+            })
+            .unwrap_or_else(|error| panic!("{label} must evaluate: {error}"));
+            assert_eq!(
+                outcome.decision,
+                Decision::Allow,
+                "{label} still has a human subject and must be allowed, got {outcome:?}"
+            );
+        }
+    }
+
+    /// 反方向：没有任何人类标签的纯景物 / 静物 / 动物图要被组合条件拦下。
+    #[test]
+    fn shipped_template_blocks_non_human_only_scenes() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/rules.toml.example");
+        let rules = load_file(&path).unwrap().config;
+        let db = crate::db::Db::open_in_memory().unwrap();
+
+        let cases = [
+            (
+                "empty torii landscape",
+                vec![
+                    "highres",
+                    "scenery",
+                    "torii",
+                    "sky",
+                    "outdoors",
+                    "no_humans",
+                ],
+            ),
+            (
+                "still life on a table",
+                vec!["highres", "still_life", "fruit", "table", "no_humans"],
+            ),
+            (
+                "pixiv scenery only",
+                vec!["highres", "風景", "空", "屋外", "建物"],
+            ),
+        ];
+        for (label, tags) in cases {
+            let mut subject = subject();
+            subject.tags = tags.iter().map(|tag| (tag.to_string(), None)).collect();
+            let outcome = evaluate(DecisionInput {
+                db: &db,
+                config: &rules,
+                subject: &subject,
+            })
+            .unwrap_or_else(|error| panic!("{label} must evaluate: {error}"));
+            assert_eq!(
+                outcome.decision,
+                Decision::Block,
+                "{label} has no human subject and should be blocked, got {outcome:?}"
+            );
+        }
+    }
+
+    /// 用发版规则模板 + 打标模型对两张截图的真实输出，确认两张都拦得住。
+    ///
+    /// 雷丘那张同时带 `no_humans` / `animal_focus` / `food_focus`，2026-11-28 起
+    /// 会先被非人像黑名单拦下，因此只断言 block，不再要求 reason 必须是 combo。
     #[test]
     fn shipped_template_blocks_both_reported_screenshots() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1333,9 +1613,12 @@ ignore = ["Original"]
             assert_eq!(
                 outcome.decision,
                 Decision::Block,
-                "{label} should be blocked by a combo rule, got {outcome:?}"
+                "{label} should be blocked, got {outcome:?}"
             );
-            assert_eq!(outcome.reason, "combo rule", "{label}");
+            assert!(
+                outcome.reason == "combo rule" || outcome.reason == "tag blacklist",
+                "{label} should be blocked by a combo or the tag blacklist, got {outcome:?}"
+            );
         }
     }
 

@@ -132,16 +132,25 @@ pub struct TaggingSettings {
     pub token_file: Option<PathBuf>,
     pub concurrency: usize,
     pub timeout_secs: u64,
+    /// 首次启动时打标队列是否已开启；运行期状态存数据库，管理页可随时切换。
+    pub queue_enabled: bool,
 }
+
+/// 默认打标后端：box 通过 EasyTier 直连本机 Windows 客户端 tagger。
+///
+/// 2026-11-29 实测 box → `10.126.126.1:8793` 的 `/tag` 可用，直连比
+/// 云端 `.2` 代理少一跳；客户端离线时 ingest 仍按失败转 review。
+pub const DEFAULT_TAGGING_ENDPOINT: &str = "http://10.126.126.1:8793/tag";
 
 impl Default for TaggingSettings {
     fn default() -> Self {
         Self {
-            backend: None,
-            endpoint: None,
+            backend: Some("http".to_string()),
+            endpoint: Some(DEFAULT_TAGGING_ENDPOINT.to_string()),
             token_file: None,
             concurrency: 2,
             timeout_secs: 1800,
+            queue_enabled: false,
         }
     }
 }
@@ -316,6 +325,32 @@ signing_key_file = "/etc/kanalib/media-key"
         assert!(config.service.bind.ip().is_loopback());
         assert!(config.admin.enabled);
         assert_eq!(config.admin.bind.port(), 8791);
+        assert_eq!(config.tagging.backend.as_deref(), Some("http"));
+        assert_eq!(
+            config.tagging.endpoint.as_deref(),
+            Some(DEFAULT_TAGGING_ENDPOINT)
+        );
+        assert!(!config.tagging.queue_enabled);
+    }
+
+    #[test]
+    fn tagging_settings_can_disable_backend_and_open_queue() {
+        let config: IngestConfig = toml::from_str(
+            r#"
+[tagging]
+backend = "http"
+endpoint = "http://10.126.126.2:8793/tag"
+queue_enabled = true
+timeout_secs = 60
+"#,
+        )
+        .expect("tagging config");
+        assert_eq!(
+            config.tagging.endpoint.as_deref(),
+            Some(DEFAULT_TAGGING_ENDPOINT)
+        );
+        assert!(config.tagging.queue_enabled);
+        assert_eq!(config.tagging.timeout_secs, 60);
     }
 
     #[test]

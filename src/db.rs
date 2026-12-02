@@ -9,7 +9,7 @@ use sha1::Digest;
 
 use crate::source::{AiType, Rating};
 
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -226,6 +226,17 @@ CREATE INDEX IF NOT EXISTS idx_rule_proposals_state
     ON rule_proposals(state, created_at);
 "#;
 
+const MIGRATION_V8: &str = r#"
+CREATE TABLE IF NOT EXISTS service_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+"#;
+
+/// 打标队列开关的持久化键。
+pub const TAGGING_QUEUE_STATE_KEY: &str = "tagging.queue_enabled";
+
 #[derive(Debug)]
 pub struct Db {
     connection: Connection,
@@ -311,6 +322,9 @@ impl Db {
         }
         if version < 7 {
             tx.execute_batch(MIGRATION_V7)?;
+        }
+        if version < 8 {
+            tx.execute_batch(MIGRATION_V8)?;
         }
         tx.execute(
             "INSERT OR IGNORE INTO schema_meta(version) VALUES (?1)",
@@ -756,6 +770,72 @@ impl Db {
             .map_err(Into::into)
     }
 
+    /// 运行期服务状态；`None` 表示从未写过，调用方决定默认值。
+    pub fn service_state(&self, key: &str) -> Result<Option<String>> {
+        self.connection
+            .query_row(
+                "SELECT value FROM service_state WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_service_state(&self, key: &str, value: &str) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO service_state(key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+            params![key, value, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 首次启动时写入配置给的初值；已有运行期状态时保持不动。
+    pub fn seed_tagging_queue_enabled(&self, enabled: bool) -> Result<bool> {
+        self.connection.execute(
+            "INSERT OR IGNORE INTO service_state(key, value, updated_at) VALUES (?1, ?2, ?3)",
+            params![
+                TAGGING_QUEUE_STATE_KEY,
+                if enabled { "1" } else { "0" },
+                now()
+            ],
+        )?;
+        self.tagging_queue_enabled(enabled)
+    }
+
+    pub fn tagging_queue_enabled(&self, default: bool) -> Result<bool> {
+        Ok(self
+            .service_state(TAGGING_QUEUE_STATE_KEY)?
+            .map(|value| matches!(value.as_str(), "1" | "true" | "on"))
+            .unwrap_or(default))
+    }
+
+    pub fn set_tagging_queue_enabled(&self, enabled: bool) -> Result<()> {
+        self.set_service_state(TAGGING_QUEUE_STATE_KEY, if enabled { "1" } else { "0" })
+    }
+
+    /// 队列开启时把「因打标不可用而转 review」的条目放回 pending；
+    /// 其它 review（规则命中、模型失败）保持人工处理，避免重复烧 GPU。
+    pub fn requeue_tagging_failure_reviews(&self, first: &str, second: &str) -> Result<usize> {
+        let changed = self.connection.execute(
+            "UPDATE items
+                SET decision='pending', decision_reason=NULL, updated_at=?1
+              WHERE decision='review' AND decision_reason IN (?2, ?3)",
+            params![now(), first, second],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn tagging_failure_review_count(&self, first: &str, second: &str) -> Result<i64> {
+        Ok(self.connection.query_row(
+            "SELECT COUNT(*) FROM items
+              WHERE decision='review' AND decision_reason IN (?1, ?2)",
+            params![first, second],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn item_tag_names(&self, item_id: &str) -> Result<Vec<(String, Option<String>)>> {
         let mut statement = self.connection.prepare(
             "SELECT t.name, t.translated_name
@@ -937,6 +1017,28 @@ impl Db {
             .connection
             .prepare("SELECT decision, COUNT(*) FROM items GROUP BY decision")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// 每个来源已入库的条目数；管理页「私网来源」列表用。
+    pub fn item_counts_by_source(&self) -> Result<Vec<(String, i64)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT source, COUNT(*) FROM items GROUP BY source")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// 来源最近一次同步时间与错误；管理页展示用，不含凭据。
+    pub fn source_runtime(&self) -> Result<Vec<(String, Option<i64>, Option<String>)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id, last_sync_at, last_error FROM sources")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }

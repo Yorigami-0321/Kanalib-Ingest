@@ -28,7 +28,13 @@ pub struct DecisionReport {
     pub blocked: usize,
     pub reviewed: usize,
     pub tagged: usize,
+    /// 需要补标但打标队列未开启而留在 pending 的条目数。
+    pub deferred: usize,
 }
+
+/// 打标后端缺失时写入 review 的原因；管理页开启队列时按此原因回填。
+pub const TAGGER_UNAVAILABLE_REASON: &str = "tag budget short; tagger unavailable";
+pub const MODEL_TAGGING_FAILED_REASON: &str = "model tagging failed";
 
 struct ItemDecision {
     outcome: RuleOutcome,
@@ -57,6 +63,21 @@ pub async fn run_decisions_with_concurrency(
     metrics: &Metrics,
     concurrency: usize,
 ) -> Result<DecisionReport> {
+    run_decisions_gated(db, config, tagging, metrics, concurrency, true).await
+}
+
+/// 带打标队列闸门的决策轮次。
+///
+/// `tagging_enabled == false` 时，需要补标的条目保持 `pending`，不写 review、
+/// 不调用后端；这样恢复队列后还能继续处理，而不是把整批条目推给人工审核。
+pub async fn run_decisions_gated(
+    db: &Db,
+    config: &Arc<RuleConfig>,
+    tagging: Option<&Arc<dyn TaggingBackend>>,
+    metrics: &Metrics,
+    concurrency: usize,
+    tagging_enabled: bool,
+) -> Result<DecisionReport> {
     let pending = db.pending_decision_items()?;
     let mut report = DecisionReport::default();
     if pending.is_empty() {
@@ -64,7 +85,7 @@ pub async fn run_decisions_with_concurrency(
     }
     if concurrency <= 1 {
         for item in &pending {
-            let scan = process_one(db, config, tagging, metrics, item).await;
+            let scan = process_one(db, config, tagging, metrics, item, tagging_enabled).await;
             tally(&mut report, scan, metrics);
         }
         return Ok(report);
@@ -76,7 +97,7 @@ pub async fn run_decisions_with_concurrency(
         .map(PathBuf::from)
     else {
         for item in &pending {
-            let scan = process_one(db, config, tagging, metrics, item).await;
+            let scan = process_one(db, config, tagging, metrics, item, tagging_enabled).await;
             tally(&mut report, scan, metrics);
         }
         return Ok(report);
@@ -99,7 +120,9 @@ pub async fn run_decisions_with_concurrency(
                     let Some(item) = item else {
                         break;
                     };
-                    scans.push(process_one(&db, config, tagging, metrics, &item).await);
+                    scans.push(
+                        process_one(&db, config, tagging, metrics, &item, tagging_enabled).await,
+                    );
                 }
                 scans
             }
@@ -116,6 +139,7 @@ pub async fn run_decisions_with_concurrency(
 enum ItemScan {
     Applied(ItemDecision),
     FallbackReview,
+    Deferred,
     Failed,
 }
 
@@ -125,9 +149,11 @@ async fn process_one(
     tagging: Option<&Arc<dyn TaggingBackend>>,
     metrics: &Metrics,
     pending: &PendingDecisionItem,
+    tagging_enabled: bool,
 ) -> ItemScan {
-    let decision = match decide_item(db, config, tagging, metrics, pending).await {
-        Ok(decision) => decision,
+    let decision = match decide_item(db, config, tagging, metrics, pending, tagging_enabled).await {
+        Ok(Some(decision)) => decision,
+        Ok(None) => return ItemScan::Deferred,
         Err(error) => {
             warn!(item = %pending.id, %error, "decision failed; recording review");
             return if record_fallback_review(db, config, &pending.id, metrics) {
@@ -175,6 +201,7 @@ fn tally(report: &mut DecisionReport, scan: ItemScan, metrics: &Metrics) {
             report.decided += 1;
             report.reviewed += 1;
         }
+        ItemScan::Deferred => report.deferred += 1,
         ItemScan::Failed => {}
     }
 }
@@ -185,7 +212,8 @@ async fn decide_item(
     tagging: Option<&Arc<dyn TaggingBackend>>,
     metrics: &Metrics,
     pending: &PendingDecisionItem,
-) -> Result<ItemDecision> {
+    tagging_enabled: bool,
+) -> Result<Option<ItemDecision>> {
     let mut subject = RuleSubject {
         source: pending.source.clone(),
         source_enabled: db.source_enabled(&pending.source)?,
@@ -218,16 +246,19 @@ async fn decide_item(
         subject: &subject,
     })?;
     if outcome.needs_tagging {
+        if !tagging_enabled {
+            return Ok(None);
+        }
         metrics.record_tag_budget_hit(&subject.source);
         let Some(backend) = tagging else {
             metrics.record_model_error();
-            outcome = RuleOutcome::review_public("tag budget short; tagger unavailable", vec![]);
-            return Ok(ItemDecision {
+            outcome = RuleOutcome::review_public(TAGGER_UNAVAILABLE_REASON, vec![]);
+            return Ok(Some(ItemDecision {
                 outcome,
                 tag_source,
                 tag_count: subject.tags.len(),
                 tagged,
-            });
+            }));
         };
         let image_path = pending.original_path.as_deref().unwrap_or_default();
         match backend
@@ -258,12 +289,12 @@ async fn decide_item(
             Err(error) => {
                 metrics.record_model_error();
                 warn!(item = %pending.id, %error, "model tagging failed; review");
-                outcome = RuleOutcome::review_public("model tagging failed", vec![]);
+                outcome = RuleOutcome::review_public(MODEL_TAGGING_FAILED_REASON, vec![]);
             }
         }
     }
 
-    Ok(ItemDecision {
+    Ok(Some(ItemDecision {
         outcome,
         tag_source,
         tag_count: if tag_source == "source" {
@@ -272,7 +303,7 @@ async fn decide_item(
             subject.tags.len()
         },
         tagged,
-    })
+    }))
 }
 
 fn record_fallback_review(db: &Db, config: &RuleConfig, item_id: &str, metrics: &Metrics) -> bool {

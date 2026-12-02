@@ -1,0 +1,17 @@
+# Rust 构建产物与本地运行状态
+/target/
+.kanalib/
+
+# 本地测试/调试残留
+*.log
+.env
+.env.*
+!.env.example
+
+# 操作系统与 IDE 垃圾文件
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+.vs/

@@ -57,6 +57,23 @@ impl Metrics {
         self.model_error_streak.store(0, Ordering::Relaxed);
     }
 
+    pub fn model_errors_total(&self) -> u64 {
+        self.model_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn model_error_streak(&self) -> u64 {
+        self.model_error_streak.load(Ordering::Relaxed)
+    }
+
+    /// 因来源标签不足而实际送打标服务的条数；管理页用它表达「请求量」。
+    pub fn tagger_requests_total(&self) -> u64 {
+        self.budget_hits
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .sum()
+    }
+
     pub fn record_push_failures(&self, count: u64) {
         if count > 0 {
             self.push_failures.fetch_add(count, Ordering::Relaxed);

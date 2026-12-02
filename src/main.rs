@@ -99,6 +99,12 @@ async fn run(args: Args, config: IngestConfig) -> Result<()> {
     }
 
     let mut db = Db::open(&db_path)?;
+    let tagging_queue_enabled = db.seed_tagging_queue_enabled(config.tagging.queue_enabled)?;
+    info!(
+        enabled = tagging_queue_enabled,
+        endpoint = config.tagging.endpoint.as_deref().unwrap_or("(none)"),
+        "tagging queue state ready"
+    );
     // mock 来源没有真实内容要过滤，才允许用内置默认规则；真实来源缺规则文件一律拒绝启动。
     let rules_state = if source_id == "mock" && config.service.rules_file.is_none() {
         RulesState::load_without_file(&db)?
@@ -169,11 +175,18 @@ async fn run(args: Args, config: IngestConfig) -> Result<()> {
     let push_config = build_push_config(&args, &config)?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     start_media_server(&config, &db_path, shutdown_rx.clone()).await?;
+    let admin_tagging_endpoint = tagging_backend
+        .is_some()
+        .then(|| config.tagging.endpoint.clone())
+        .flatten();
+    let source_summaries = source_summaries(&config, &source_id);
     start_admin_server(
         &config,
         &db_path,
         Arc::clone(&rules_state),
         Arc::clone(&metrics),
+        admin_tagging_endpoint,
+        source_summaries,
         shutdown_rx,
     )
     .await?;
@@ -257,12 +270,19 @@ async fn run(args: Args, config: IngestConfig) -> Result<()> {
         }
 
         let active_rules = rules_state.current();
-        match pipeline::run_decisions_with_concurrency(
+        let tagging_queue_enabled = db
+            .tagging_queue_enabled(config.tagging.queue_enabled)
+            .unwrap_or_else(|error| {
+                warn!(%error, "read tagging queue state failed; pausing tagging");
+                false
+            });
+        match pipeline::run_decisions_gated(
             &db,
             &active_rules.config,
             tagging_backend.as_ref(),
             metrics.as_ref(),
             config.tagging.concurrency.max(1),
+            tagging_queue_enabled,
         )
         .await
         {
@@ -272,6 +292,8 @@ async fn run(args: Args, config: IngestConfig) -> Result<()> {
                 blocked = report.blocked,
                 reviewed = report.reviewed,
                 tagged = report.tagged,
+                deferred = report.deferred,
+                tagging_enabled = tagging_queue_enabled,
                 version = %active_rules.version,
                 "rules applied"
             ),
@@ -505,11 +527,65 @@ async fn start_media_server(
     Ok(())
 }
 
+/// 管理页只需要的来源摘要；不包含 token、路径与抓取凭据。
+fn source_summaries(config: &IngestConfig, active: &str) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let public = &config.source.public;
+    let targets = public
+        .targets
+        .iter()
+        .map(|target| {
+            json!({
+                "kind": &target.kind,
+                "mode": &target.mode,
+                "content": &target.content,
+                "tag": &target.tag,
+                "order": &target.order,
+                "user_id": &target.user_id,
+                "pages": target.pages,
+                "limit": target.limit,
+            })
+        })
+        .collect::<Vec<_>>();
+    let pixiv = &config.source.pixiv;
+    let mut sources = vec![
+        json!({
+            "id": "public",
+            "kind": "public",
+            "enabled": public.enabled,
+            "active": active == "public",
+            "targets": targets,
+            "bookmark_users": 0,
+        }),
+        json!({
+            "id": "pixiv",
+            "kind": "pixiv",
+            "enabled": pixiv.enabled,
+            "active": active == "pixiv",
+            "targets": [],
+            "bookmark_users": pixiv.bookmark_users.len(),
+        }),
+    ];
+    if active == "mock" {
+        sources.push(json!({
+            "id": "mock",
+            "kind": "mock",
+            "enabled": true,
+            "active": true,
+            "targets": [],
+            "bookmark_users": 0,
+        }));
+    }
+    sources
+}
+
 async fn start_admin_server(
     config: &IngestConfig,
     db_path: &std::path::Path,
     rules: Arc<RulesState>,
     metrics: Arc<Metrics>,
+    tagging_endpoint: Option<String>,
+    sources: Vec<serde_json::Value>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     if !config.admin.enabled {
@@ -547,7 +623,9 @@ async fn start_admin_server(
         config.service.rules_file.clone(),
         metrics,
     )
-    .with_auth(token, config.admin.allowed_ips.clone());
+    .with_auth(token, config.admin.allowed_ips.clone())
+    .with_tagging_endpoint(tagging_endpoint)
+    .with_sources(sources);
     let router = admin::router(state);
     tokio::spawn(async move {
         loop {

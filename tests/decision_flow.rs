@@ -557,6 +557,72 @@ async fn tagger_failure_empty_tags_and_missing_backend_never_allow() {
 }
 
 #[tokio::test]
+async fn tagging_queue_gate_defers_items_until_enabled() {
+    let pages = vec![work(
+        "short",
+        "author-a",
+        Rating::All,
+        Some(0),
+        &[],
+        &["オリジナル"],
+    )];
+
+    // 闸门关闭：即使后端可用也不调用，条目保持 pending。
+    let dir = TempDir::new().unwrap();
+    let mut db = Db::open_in_memory().unwrap();
+    ingest_and_download(&mut db, &pages, dir.path())
+        .await
+        .unwrap();
+    let short = item_id("mock", "short", 0);
+    let (endpoint, calls) = start_tagger(
+        200,
+        HashMap::new(),
+        vec!["art".to_string(), "sky".to_string(), "sea".to_string()],
+    )
+    .await;
+    let backend: Arc<dyn TaggingBackend> =
+        Arc::new(HttpTaggingBackend::new(endpoint, Duration::from_secs(5), 2).unwrap());
+    let report =
+        pipeline::run_decisions_gated(&db, &rules_config(), Some(&backend), &metrics(), 1, false)
+            .await
+            .unwrap();
+    assert_eq!(report.decided, 0);
+    assert_eq!(report.deferred, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(item_decision(&db, &short), "pending");
+
+    // 没有后端但闸门关闭时同样只延后，不写 review。
+    let dir = TempDir::new().unwrap();
+    let mut db = Db::open_in_memory().unwrap();
+    ingest_and_download(&mut db, &pages, dir.path())
+        .await
+        .unwrap();
+    let report = pipeline::run_decisions_gated(&db, &rules_config(), None, &metrics(), 1, false)
+        .await
+        .unwrap();
+    assert_eq!(report.deferred, 1);
+    assert_eq!(item_decision(&db, &short), "pending");
+
+    // 打开闸门后，下一轮正常补标并落终态。
+    let (endpoint, calls) = start_tagger(
+        200,
+        HashMap::new(),
+        vec!["art".to_string(), "sky".to_string(), "sea".to_string()],
+    )
+    .await;
+    let backend: Arc<dyn TaggingBackend> =
+        Arc::new(HttpTaggingBackend::new(endpoint, Duration::from_secs(5), 2).unwrap());
+    let report =
+        pipeline::run_decisions_gated(&db, &rules_config(), Some(&backend), &metrics(), 1, true)
+            .await
+            .unwrap();
+    assert_eq!(report.decided, 1);
+    assert_eq!(report.tagged, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(item_decision(&db, &short), "allow");
+}
+
+#[tokio::test]
 async fn r18g_three_routes_block_and_duplicate_hash_blocks_second_item() {
     let dir = TempDir::new().unwrap();
     let mut db = Db::open_in_memory().unwrap();

@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use crate::{
     db::{Db, now},
     metrics::{Metrics, escape_label},
+    pipeline::{MODEL_TAGGING_FAILED_REASON, TAGGER_UNAVAILABLE_REASON},
     review::{self, ReviewAction},
     rules_edit::{ApplyOutcome, ProposalKind, RulesEditor, payload_value},
     rules_state::RulesState,
@@ -38,6 +39,8 @@ pub struct AdminState {
     pub metrics: Arc<Metrics>,
     token: Option<Arc<str>>,
     allowed_ips: Arc<Vec<IpAddr>>,
+    tagging_endpoint: Option<String>,
+    sources: Arc<Vec<Value>>,
 }
 
 struct ItemPaths {
@@ -64,6 +67,8 @@ impl AdminState {
             metrics,
             token: None,
             allowed_ips: Arc::new(Vec::new()),
+            tagging_endpoint: None,
+            sources: Arc::new(Vec::new()),
         }
     }
 
@@ -73,11 +78,26 @@ impl AdminState {
         self.allowed_ips = Arc::new(allowed_ips);
         self
     }
+
+    /// 打标后端地址；只用于管理页展示与「已配置」判断，不含 token。
+    pub fn with_tagging_endpoint(mut self, endpoint: Option<String>) -> Self {
+        self.tagging_endpoint = endpoint;
+        self
+    }
+
+    /// 已配置的来源摘要（不含 token/本地路径）；管理 API 再补运行时计数。
+    pub fn with_sources(mut self, sources: Vec<Value>) -> Self {
+        self.sources = Arc::new(sources);
+        self
+    }
 }
 
 pub fn router(state: AdminState) -> Router {
     let api = Router::new()
         .route("/admin/api/status", get(status))
+        .route("/admin/api/tagging", get(tagging_state))
+        .route("/admin/api/tagging/queue", post(set_tagging_queue))
+        .route("/admin/api/sources", get(sources_state))
         .route("/admin/api/metrics", get(metrics_text))
         .route("/admin/api/review", get(review_list))
         .route("/admin/api/review/{id}/allow", post(review_allow))
@@ -184,6 +204,12 @@ fn status_json(state: &AdminState) -> Result<Value> {
     let active = state.rules.current();
     let latest = db.latest_rule_snapshot()?;
     let (review_count, review_oldest) = db.review_backlog()?;
+    let item_counts = db
+        .decision_counts()?
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+    let tagging_enabled = db.tagging_queue_enabled(false)?;
+    let tagging_pending = item_counts.get("pending").copied().unwrap_or(0);
     Ok(json!({
         "ok": true,
         "rules": {
@@ -195,10 +221,173 @@ fn status_json(state: &AdminState) -> Result<Value> {
             "tag_blacklist_empty": active.config.tag_blacklist_is_empty(),
             "last_error": state.rules.last_error(),
         },
-        "items": db.decision_counts()?.into_iter().collect::<BTreeMap<_, _>>(),
+        "items": item_counts,
         "download_queue": db.download_queue_counts()?.into_iter().collect::<BTreeMap<_, _>>(),
         "review": { "count": review_count, "oldest_updated_at": review_oldest },
+        "tagging": {
+            "enabled": tagging_enabled,
+            "configured": state.tagging_endpoint.is_some(),
+            "endpoint": state.tagging_endpoint.as_deref(),
+            "pending": tagging_pending,
+            "tagger_requests_total": state.metrics.tagger_requests_total(),
+            "model_errors_total": state.metrics.model_errors_total(),
+            "model_error_streak": state.metrics.model_error_streak(),
+            "tagger_unavailable_reviews": db.tagging_failure_review_count(
+                MODEL_TAGGING_FAILED_REASON,
+                TAGGER_UNAVAILABLE_REASON,
+            )?,
+        },
         "push_pending": db.push_pending_count()?,
+    }))
+}
+
+async fn tagging_state(State(state): State<AdminState>) -> Response {
+    match blocking_ok(move || tagging_json(&state)).await {
+        Ok(value) => Json(value).into_response(),
+        Err(response) => response,
+    }
+}
+
+fn tagging_json(state: &AdminState) -> Result<Value> {
+    let db = Db::open_read(&state.db_path)?;
+    let item_counts = db
+        .decision_counts()?
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+    Ok(json!({
+        "ok": true,
+        "enabled": db.tagging_queue_enabled(false)?,
+        "configured": state.tagging_endpoint.is_some(),
+        "endpoint": state.tagging_endpoint.as_deref(),
+        "pending": item_counts.get("pending").copied().unwrap_or(0),
+        "pending_items": pending_json(&state.db_path, 40)?,
+        "tagger_requests_total": state.metrics.tagger_requests_total(),
+        "model_errors_total": state.metrics.model_errors_total(),
+        "model_error_streak": state.metrics.model_error_streak(),
+        "tagger_unavailable_reviews": db.tagging_failure_review_count(
+            MODEL_TAGGING_FAILED_REASON,
+            TAGGER_UNAVAILABLE_REASON,
+        )?,
+    }))
+}
+
+/// 队列里最早等待打标的条目；桌面端用它显示「云端待处理队列」。
+fn pending_json(db_path: &Path, limit: usize) -> Result<Vec<Value>> {
+    let db = Db::open_read(db_path)?;
+    let mut statement = db.connection().prepare(
+        "SELECT i.id, i.width, i.height, i.updated_at, i.source,
+                (SELECT MAX(score) FROM item_tags WHERE item_id = i.id),
+                w.external_id, w.title, a.external_id, a.name
+           FROM items i JOIN works w ON w.id = i.work_id
+            LEFT JOIN authors a ON a.id = w.author_id
+          WHERE i.decision = 'pending'
+          ORDER BY i.updated_at ASC, i.id
+          LIMIT ?1",
+    )?;
+    let rows = statement.query_map([limit as i64], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, u32>(1)?,
+            row.get::<_, u32>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<f64>>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, Option<String>>(9)?,
+        ))
+    })?;
+    let mut values = Vec::new();
+    for row in rows {
+        let (id, width, height, updated_at, source, score, work_id, title, author_id, author_name) =
+            row?;
+        values.push(json!({
+            "id": id,
+            "reason": null,
+            "width": width,
+            "height": height,
+            "updated_at": updated_at,
+            "source": source,
+            "score": score,
+            "work_id": work_id,
+            "title": title,
+            "author_id": author_id,
+            "author_name": author_name,
+            "tags": Vec::<String>::new(),
+            "r18g": false,
+            "allowable": true,
+        }));
+    }
+    Ok(values)
+}
+
+async fn sources_state(State(state): State<AdminState>) -> Response {
+    match blocking_ok(move || sources_json(&state)).await {
+        Ok(value) => Json(value).into_response(),
+        Err(response) => response,
+    }
+}
+
+fn sources_json(state: &AdminState) -> Result<Value> {
+    let db = Db::open_read(&state.db_path)?;
+    let counts = db
+        .item_counts_by_source()?
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+    let runtime = db
+        .source_runtime()?
+        .into_iter()
+        .map(|(id, last_sync_at, last_error)| (id, (last_sync_at, last_error)))
+        .collect::<BTreeMap<_, _>>();
+    let sources = state
+        .sources
+        .iter()
+        .map(|source| {
+            let mut source = source.clone();
+            let id = source
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            source["items"] = json!(counts.get(&id).copied().unwrap_or(0));
+            if let Some((last_sync_at, last_error)) = runtime.get(&id) {
+                source["last_sync_at"] = json!(last_sync_at);
+                source["last_error"] = json!(last_error);
+            }
+            source
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({ "ok": true, "sources": sources }))
+}
+
+#[derive(Debug, Deserialize)]
+struct TaggingQueueToggle {
+    enabled: bool,
+}
+
+async fn set_tagging_queue(
+    State(state): State<AdminState>,
+    Json(body): Json<TaggingQueueToggle>,
+) -> Response {
+    match blocking_ok(move || set_tagging_queue_value(&state, body.enabled)).await {
+        Ok(value) => Json(value).into_response(),
+        Err(response) => response,
+    }
+}
+
+fn set_tagging_queue_value(state: &AdminState, enabled: bool) -> Result<Value> {
+    let db = Db::open(&state.db_path)?;
+    db.set_tagging_queue_enabled(enabled)?;
+    let requeued = if enabled {
+        db.requeue_tagging_failure_reviews(MODEL_TAGGING_FAILED_REASON, TAGGER_UNAVAILABLE_REASON)?
+    } else {
+        0
+    };
+    Ok(json!({
+        "ok": true,
+        "enabled": enabled,
+        "requeued": requeued,
     }))
 }
 
@@ -888,6 +1077,19 @@ tr:last-child td{border-bottom:0}
 .diff{background:#0b0f14;border:1px solid var(--line);border-radius:8px;padding:10px;max-height:380px;overflow:auto;font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre}
 .diff .add{color:var(--ok)}.diff .remove{color:var(--bad)}.diff .context{color:var(--dim)}
 #diff-panel{margin-top:16px}
+.tagging-bar{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:12px 28px;border-bottom:1px solid var(--line);background:linear-gradient(90deg,rgba(47,129,247,.12),transparent 60%)}
+.tagging-copy{display:grid;gap:2px;min-width:260px;flex:1}
+.tagging-copy b{font-size:13px}
+.tagging-copy .meta{font-size:12px}
+.switch{position:relative;display:inline-flex;width:44px;height:24px;flex:none}
+.switch input{opacity:0;width:0;height:0}
+.switch .track{position:absolute;inset:0;border-radius:999px;background:var(--line);transition:background .15s;cursor:pointer}
+.switch .track::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .15s}
+.switch input:checked + .track{background:var(--ok)}
+.switch input:checked + .track::after{transform:translateX(20px)}
+.switch input:disabled + .track{opacity:.4;cursor:not-allowed}
+.tagging-state{font-size:12px;border:1px solid var(--line);border-radius:999px;padding:2px 10px;color:var(--dim)}
+.tagging-state.on{color:var(--ok);border-color:var(--ok)}
 </style>
 </head>
 <body>
@@ -901,6 +1103,17 @@ tr:last-child td{border-bottom:0}
   </div>
 </header>
 <div class="pills" id="pills"></div>
+<div class="tagging-bar">
+  <div class="tagging-copy">
+    <b>打标队列</b>
+    <span class="meta" id="tagging-meta">loading…</span>
+  </div>
+  <span class="tagging-state" id="tagging-state">—</span>
+  <label class="switch" title="手动开始/暂停 box 端来源打标队列">
+    <input type="checkbox" id="tagging-toggle" aria-label="打标队列开关">
+    <span class="track"></span>
+  </label>
+</div>
 <main>
   <section>
     <h2>审核队列 <span class="meta" id="review-count"></span></h2>
@@ -1006,10 +1219,20 @@ function renderStatus(status) {
   const rules = status.rules;
   $("rules-meta").textContent = `${rules.path || "(default rules)"} · hash ${rules.hash.slice(0, 12)}…`;
   const queue = Object.entries(status.download_queue).map(([k, v]) => `${k} ${v}`).join(" · ") || "0";
+  const tagging = status.tagging || {};
+  const toggle = $("tagging-toggle");
+  toggle.checked = !!tagging.enabled;
+  toggle.disabled = !tagging.configured;
+  const endpoint = tagging.endpoint || "未配置后端";
+  $("tagging-meta").textContent = `${endpoint} · 待决策 ${tagging.pending ?? 0} · 待补标 review ${tagging.tagger_unavailable_reviews ?? 0}`;
+  const stateNode = $("tagging-state");
+  stateNode.textContent = !tagging.configured ? "不可用" : tagging.enabled ? "处理中" : "已暂停";
+  stateNode.className = `tagging-state${tagging.enabled && tagging.configured ? " on" : ""}`;
   $("pills").innerHTML = [
     `版本 <b>${esc(rules.version)}</b>`,
     rules.loaded_at ? `上次加载 <b>${new Date(rules.loaded_at * 1000).toLocaleString()}</b>` : "",
     `review <b>${status.review.count}</b>`,
+    `打标 <b>${tagging.configured ? (tagging.enabled ? "运行" : "暂停") : "未配置"}</b>`,
     `待应用草稿 <b>${rules.pending_proposals}</b>`,
     `下载队列 <b>${esc(queue)}</b>`,
     `推送待发 <b>${status.push_pending}</b>`,
@@ -1146,6 +1369,20 @@ async function rejectProposal(id) {
   try { await post(`/admin/api/proposals/${id}/reject`, { reviewer: "operator" }); flash("草稿已驳回"); await load(); }
   catch (error) { flash(error.message, true); }
 }
+$("tagging-toggle").addEventListener("change", async (event) => {
+  const enabled = event.target.checked;
+  event.target.disabled = true;
+  try {
+    const result = await post("/admin/api/tagging/queue", { enabled });
+    flash(enabled ? `队列已开启${result.requeued ? `，重新入队 ${result.requeued} 条` : ""}` : "队列已暂停");
+    await load();
+  } catch (error) {
+    flash(error.message, true);
+    event.target.checked = !enabled;
+  } finally {
+    event.target.disabled = false;
+  }
+});
 $("reload-btn").addEventListener("click", async () => {
   try { const result = await post("/admin/api/rules/reload"); flash(result.reloaded ? `已重载 ${result.version}` : "规则未变化"); await load(); }
   catch (error) { flash(error.message, true); }
