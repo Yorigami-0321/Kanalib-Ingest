@@ -1036,9 +1036,7 @@ impl Db {
         let mut statement = self
             .connection
             .prepare("SELECT id, last_sync_at, last_error FROM sources")?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
     }
