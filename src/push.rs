@@ -395,12 +395,28 @@ pub async fn flush<T: PushTransport>(
     now_ts: i64,
     limit: usize,
 ) -> Result<PushOutcome> {
+    flush_with_clock(db, config, transport, now_ts, limit, &crate::db::now).await
+}
+
+/// `now_ts` 只用于挑选到期批次；每个签名请求在发送前重新取时钟。
+///
+/// 缩略图逐张上传可能耗时数十秒，复用同一个时间戳会让最后的批次越过
+/// 网页端 ±300s 的签名时间窗，被当成 4xx 拒绝。
+#[doc(hidden)]
+pub async fn flush_with_clock<T: PushTransport, C: Fn() -> i64 + Sync>(
+    db: &Db,
+    config: &PushConfig,
+    transport: &T,
+    now_ts: i64,
+    limit: usize,
+    clock: &C,
+) -> Result<PushOutcome> {
     let mut outcome = PushOutcome::default();
     for batch in pending(db, now_ts, limit)? {
         let attempts = batch.attempts + 1;
         if batch.kind == PushKind::Allow
             && let Err(error) =
-                sync_thumbs(db, config, transport, &batch.payload, &batch.id, now_ts).await
+                sync_thumbs(db, config, transport, &batch.payload, &batch.id, clock).await
         {
             let delay = backoff(attempts, config.backoff_base, config.backoff_max);
             mark_retry(
@@ -414,7 +430,8 @@ pub async fn flush<T: PushTransport>(
             outcome.retried += 1;
             continue;
         }
-        let request = signed_request(config, &batch, now_ts);
+        let sent_at = clock();
+        let request = signed_request(config, &batch, sent_at);
         match transport.send(request).await {
             Ok(response) => match classify_status(response.status, attempts, config) {
                 Disposition::Ack => {
@@ -462,19 +479,19 @@ pub async fn flush<T: PushTransport>(
 }
 
 /// 批次里的 allow 条目必须先把缩略图送到网页，否则 `/media/t256/<id>.jpg` 会 404。
-async fn sync_thumbs<T: PushTransport>(
+async fn sync_thumbs<T: PushTransport, C: Fn() -> i64 + Sync>(
     db: &Db,
     config: &PushConfig,
     transport: &T,
     payload: &[u8],
     batch_id: &str,
-    now_ts: i64,
+    clock: &C,
 ) -> Result<(), String> {
     let batch: IngestBatch =
         serde_json::from_slice(payload).map_err(|error| format!("invalid allow batch: {error}"))?;
     // 逐条并发上传；失败的条目仍会让批次重试，但不会再串行等待整批往返。
     let results = stream::iter(batch.items)
-        .map(|entry| sync_entry_thumbs(db, config, transport, entry, batch_id, now_ts))
+        .map(|entry| sync_entry_thumbs(db, config, transport, entry, batch_id, clock))
         .buffer_unordered(4)
         .collect::<Vec<_>>()
         .await;
@@ -484,13 +501,13 @@ async fn sync_thumbs<T: PushTransport>(
     Ok(())
 }
 
-async fn sync_entry_thumbs<T: PushTransport>(
+async fn sync_entry_thumbs<T: PushTransport, C: Fn() -> i64 + Sync>(
     db: &Db,
     config: &PushConfig,
     transport: &T,
     entry: IngestBatchItem,
     batch_id: &str,
-    now_ts: i64,
+    clock: &C,
 ) -> Result<(), String> {
     let sharp = entry.item.sharp.unwrap_or(0);
     let mut tiers = vec![("t256", "thumb_256"), ("t512", "thumb_512")];
@@ -544,7 +561,7 @@ async fn sync_entry_thumbs<T: PushTransport>(
                 format,
                 bytes,
                 batch_id,
-                now_ts,
+                clock(),
             );
             match transport.send(request).await {
                 Ok(response) if (200..300).contains(&response.status) => uploaded = true,

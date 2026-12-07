@@ -136,11 +136,9 @@ async fn run(args: Args, config: IngestConfig) -> Result<()> {
         info!(batch_id, found, "push batch replay requested");
     }
     let recovered = download::recover(&db, &media_dir)?;
-    let backfilled = download::backfill_thumbnails(&db, &media_dir)?;
     info!(
         schema = db::SCHEMA_VERSION,
         recovered,
-        backfilled,
         db = %db_path.display(),
         source = %source_id,
         "database ready"
@@ -190,6 +188,21 @@ async fn run(args: Args, config: IngestConfig) -> Result<()> {
         shutdown_rx,
     )
     .await?;
+    // 监听器先起来，健康检查不再等整库缩略图回填；解码/编码在阻塞线程池里跑。
+    {
+        let backfill_db = db_path.clone();
+        let backfill_media = media_dir.clone();
+        let backfill = tokio::task::spawn_blocking(move || -> Result<usize> {
+            let conn = Db::open(&backfill_db)?;
+            download::backfill_thumbnails(&conn, &backfill_media)
+        })
+        .await;
+        match backfill {
+            Ok(Ok(backfilled)) => info!(backfilled, "thumbnail backfill finished"),
+            Ok(Err(error)) => warn!(%error, "thumbnail backfill failed"),
+            Err(error) => warn!(%error, "thumbnail backfill task failed"),
+        }
+    }
     let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel::<()>(4);
     #[cfg(unix)]
     tokio::spawn(async move {

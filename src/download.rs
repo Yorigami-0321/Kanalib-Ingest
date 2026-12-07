@@ -359,7 +359,7 @@ pub async fn download_item(
             );
             let _ = std::fs::remove_file(&final_path);
         } else {
-            return finalize_item(db, item, config, &final_path, &ext, bytes);
+            return finalize_item(db, item, config, &final_path, &ext, bytes).await;
         }
     }
 
@@ -446,11 +446,15 @@ pub async fn download_item(
         bail!("image byte count mismatch after resume: expected {expected}, got {actual_total}");
     }
     let bytes = std::fs::read(&part_path)?;
-    let decoder = ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()?
-        .decode()
-        .context("downloaded bytes are not a valid image")?;
-    drop(decoder);
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()?
+            .decode()
+            .context("downloaded bytes are not a valid image")?;
+        Ok(bytes)
+    })
+    .await
+    .context("image validation task failed")??;
 
     std::fs::rename(&part_path, &final_path).with_context(|| {
         format!(
@@ -459,10 +463,47 @@ pub async fn download_item(
             final_path.display()
         )
     })?;
-    finalize_item(db, item, config, &final_path, &ext, bytes)
+    finalize_item(db, item, config, &final_path, &ext, bytes).await
 }
 
-fn finalize_item(
+struct RenderedThumbnails {
+    width: u32,
+    height: u32,
+    sizes: Vec<u32>,
+    thumb_256: String,
+    thumb_512: String,
+    bytes: u64,
+    sha1: String,
+}
+
+fn render_thumbnails(
+    media_dir: &std::path::Path,
+    item_id: &str,
+    bytes: Vec<u8>,
+) -> Result<RenderedThumbnails> {
+    let decoder = ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()?
+        .decode()
+        .context("stored image cannot be decoded")?;
+    let (width, height) = (decoder.width(), decoder.height());
+    let thumb_256 = write_thumbnail(media_dir, item_id, &decoder, 256)?;
+    let thumb_512 = write_thumbnail(media_dir, item_id, &decoder, 512)?;
+    let sizes = thumbnail_sizes(width, height);
+    for size in sizes.iter().copied().filter(|size| *size > 512) {
+        write_thumbnail(media_dir, item_id, &decoder, size)?;
+    }
+    Ok(RenderedThumbnails {
+        width,
+        height,
+        sizes,
+        thumb_256,
+        thumb_512,
+        bytes: bytes.len() as u64,
+        sha1: sha1_hex(&bytes),
+    })
+}
+
+async fn finalize_item(
     db: &Db,
     item: &ItemRow,
     config: &DownloadConfig,
@@ -470,36 +511,37 @@ fn finalize_item(
     ext: &str,
     bytes: Vec<u8>,
 ) -> Result<()> {
-    let decoder = ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()?
-        .decode()
-        .context("stored image cannot be decoded")?;
-    let (width, height) = (decoder.width(), decoder.height());
-    let thumb_256 = write_thumbnail(&config.media_dir, &item.id, &decoder, 256)?;
-    let thumb_512 = write_thumbnail(&config.media_dir, &item.id, &decoder, 512)?;
-    let sizes = thumbnail_sizes(width, height);
-    for size in sizes.iter().copied().filter(|size| *size > 512) {
-        write_thumbnail(&config.media_dir, &item.id, &decoder, size)?;
-    }
-    let sha1 = sha1_hex(&bytes);
+    let media_dir = config.media_dir.clone();
+    let item_id = item.id.clone();
+    let rendered =
+        tokio::task::spawn_blocking(move || render_thumbnails(&media_dir, &item_id, bytes))
+            .await
+            .context("thumbnail task failed")??;
+
     db.set_download_result(
         &item.id,
         &DownloadResult {
             path: final_path.to_string_lossy().into_owned(),
             ext: ext.to_string(),
-            bytes: bytes.len() as u64,
-            sha1,
-            width,
-            height,
+            bytes: rendered.bytes,
+            sha1: rendered.sha1,
+            width: rendered.width,
+            height: rendered.height,
         },
     )?;
-    db.set_thumbnails(&item.id, &thumb_256, &thumb_512)?;
-    for size in sizes {
+    db.set_thumbnails(&item.id, &rendered.thumb_256, &rendered.thumb_512)?;
+    for size in rendered.sizes {
         if let Err(error) = mark_thumbnail_ready(&config.media_dir, &item.id, size) {
             warn!(item = %item.id, size, %error, "thumbnail ready marker failed");
         }
     }
-    info!(item = %item.id, width, height, bytes = bytes.len(), "download completed");
+    info!(
+        item = %item.id,
+        width = rendered.width,
+        height = rendered.height,
+        bytes = rendered.bytes,
+        "download completed"
+    );
     Ok(())
 }
 

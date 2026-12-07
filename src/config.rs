@@ -347,7 +347,7 @@ timeout_secs = 60
         .expect("tagging config");
         assert_eq!(
             config.tagging.endpoint.as_deref(),
-            Some(DEFAULT_TAGGING_ENDPOINT)
+            Some("http://10.126.126.2:8793/tag")
         );
         assert!(config.tagging.queue_enabled);
         assert_eq!(config.tagging.timeout_secs, 60);

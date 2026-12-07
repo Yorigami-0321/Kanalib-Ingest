@@ -2,16 +2,17 @@ use std::{
     collections::VecDeque,
     future::Future,
     pin::Pin,
+    sync::atomic::{AtomicI64, Ordering},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use kanalib_ingest::{
-    db::Db,
+    db::{self, Db},
     push::{
         self, PushConfig, PushError, PushRequest, PushResponse, PushTransport, ThumbFormat,
         batch_id_for, build_allow_batch, enqueue_allow, enqueue_decisions, enqueue_delete, flush,
-        pending, signed_original_url, signed_request, verify_original,
+        flush_with_clock, pending, signed_original_url, signed_request, verify_original,
     },
 };
 use kanalib_wall_model::{IngestDelete, IngestDeleteItem};
@@ -280,7 +281,13 @@ async fn flush_retries_5xx_then_acks_with_signed_headers() {
             .unwrap_or_default()
     };
     assert_eq!(header("x-kanalib-batch-id"), id);
-    assert_eq!(header("x-kanalib-timestamp"), "1000");
+    let sent_at: i64 = header("x-kanalib-timestamp")
+        .parse()
+        .expect("timestamp header");
+    assert!(
+        (sent_at - db::now()).abs() < 60,
+        "签名时间戳应使用发送时刻，而不是批次挑选时刻"
+    );
     assert_eq!(header("x-kanalib-signature").len(), 64);
 }
 
@@ -359,6 +366,60 @@ async fn flush_uploads_avif_and_jpeg_thumbnails_before_batch() {
     assert!(requests[2].url.ends_with(".avif"));
     assert!(requests[3].url.ends_with(".jpg"));
     assert!(requests[6].url.ends_with("/internal/ingest/batch"));
+}
+
+#[tokio::test]
+async fn each_signed_request_uses_a_fresh_timestamp() {
+    let db = seeded_db();
+    let dir = tempfile::TempDir::new().unwrap();
+    for tier in ["t256", "t512", "t1024"] {
+        let tier_dir = dir.path().join(tier);
+        std::fs::create_dir_all(&tier_dir).unwrap();
+        std::fs::write(tier_dir.join(format!("{ITEM_ID}.jpg")), b"jpeg").unwrap();
+        std::fs::write(tier_dir.join(format!("{ITEM_ID}.avif")), b"avif").unwrap();
+    }
+    let thumb_256 = dir.path().join(format!("t256/{ITEM_ID}.jpg"));
+    let thumb_512 = dir.path().join(format!("t512/{ITEM_ID}.jpg"));
+    db.connection()
+        .execute(
+            "UPDATE items SET thumb_256=?2, thumb_512=?3 WHERE id=?1",
+            rusqlite::params![
+                ITEM_ID,
+                thumb_256.to_string_lossy().into_owned(),
+                thumb_512.to_string_lossy().into_owned()
+            ],
+        )
+        .unwrap();
+    let batch = build_allow_batch(&db, &[ITEM_ID.to_string()], None).unwrap();
+    let id = batch_id_for(&serde_json::to_vec(&batch).unwrap());
+    enqueue_allow(&db, &id, &batch).unwrap();
+    let transport = Scripted::new(Vec::new());
+
+    let ticks = AtomicI64::new(1_000);
+    let clock = || ticks.fetch_add(1, Ordering::Relaxed);
+    let outcome = flush_with_clock(&db, &config(), &transport, 1_000, 10, &clock)
+        .await
+        .unwrap();
+    assert_eq!(outcome.acked, 1);
+
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 7);
+    let stamps = requests
+        .iter()
+        .map(|request| {
+            request
+                .headers
+                .iter()
+                .find(|(name, _)| name == "x-kanalib-timestamp")
+                .map(|(_, value)| value.parse::<i64>().expect("timestamp"))
+                .expect("timestamp header")
+        })
+        .collect::<Vec<_>>();
+    let unique = stamps.iter().collect::<std::collections::HashSet<_>>();
+    assert_eq!(unique.len(), stamps.len(), "每个签名请求时间戳必须不同");
+    let batch_stamp = *stamps.last().expect("batch request");
+    assert_eq!(batch_stamp, *stamps.iter().max().expect("max"));
+    assert!(batch_stamp > stamps[0], "批次必须使用更晚的时间戳");
 }
 
 #[tokio::test]
