@@ -1032,6 +1032,7 @@ impl Db {
     }
 
     /// 来源最近一次同步时间与错误；管理页展示用，不含凭据。
+    #[allow(clippy::type_complexity)]
     pub fn source_runtime(&self) -> Result<Vec<(String, Option<i64>, Option<String>)>> {
         let mut statement = self
             .connection

@@ -33,6 +33,7 @@ clap = { workspace = true }
 futures = { workspace = true }
 hmac = { workspace = true }
 image = { workspace = true, features = ["jpeg", "png", "gif", "avif"] }
+kanalib-rules = { workspace = true }
 kanalib-wall-model = { workspace = true }
 reqwest = { workspace = true, features = ["blocking", "multipart", "stream"] }
 rusqlite = { workspace = true }

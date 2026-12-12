@@ -192,29 +192,7 @@ fn warn_if_empty_tag_blacklist(loaded: &LoadedRules) {
     }
 }
 
-/// 比较 `2026-11-22.2` 这类点分版本；数字段按数值比，混合段时数字更新。
-pub fn compare_versions(left: &str, right: &str) -> Ordering {
-    fn tokens(value: &str) -> Vec<&str> {
-        value
-            .split(|character: char| !character.is_alphanumeric())
-            .filter(|token| !token.is_empty())
-            .collect()
-    }
-    let left = tokens(left);
-    let right = tokens(right);
-    for (a, b) in left.iter().zip(right.iter()) {
-        let ordering = match (a.parse::<u64>(), b.parse::<u64>()) {
-            (Ok(a), Ok(b)) => a.cmp(&b),
-            (Ok(_), Err(_)) => Ordering::Greater,
-            (Err(_), Ok(_)) => Ordering::Less,
-            (Err(_), Err(_)) => a.cmp(b),
-        };
-        if ordering != Ordering::Equal {
-            return ordering;
-        }
-    }
-    left.len().cmp(&right.len())
-}
+pub use kanalib_rules::compare_versions;
 
 fn record_snapshot(db: &Db, loaded: &LoadedRules, loaded_by: &str) -> Result<()> {
     let config_json =

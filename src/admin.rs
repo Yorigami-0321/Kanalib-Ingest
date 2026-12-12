@@ -481,8 +481,7 @@ fn review_json(db_path: &Path, limit: usize) -> Result<Vec<Value>> {
     // 一次取回整页标签：避免每行两次查询（标签 + R-18G 判定）占满阻塞线程池。
     let mut tags_by_item: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
     if !rows.is_empty() {
-        let placeholders = std::iter::repeat("?")
-            .take(rows.len())
+        let placeholders = std::iter::repeat_n("?", rows.len())
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
